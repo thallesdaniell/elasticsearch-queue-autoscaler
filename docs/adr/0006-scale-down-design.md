@@ -1,6 +1,6 @@
 # ADR 0006: desenho de scale down para Data Nodes
 
-Status: proposta, aguardando aceite. Evolui a ADR 0003, que permanece como registro da decisão de adiar a redução no MVP.
+Status: aceita em 2026-12-16 para implementação. Pré-validação no lab pendente. Evolui a ADR 0003, que permanece como registro da decisão de adiar a redução no MVP.
 
 Contexto: o MVP só aumenta `count` e nunca reduz (ADR 0003). O custo do pico permanece até intervenção manual (docs/SPEC.md). Para reduzir Data Nodes com segurança é preciso drenar shards antes de remover o nó, respeitar ILM e manter o cluster em estado saudável durante toda a operação. Reduzir `count` sem evacuação pode perder réplicas ou disparar recovery em cascata.
 
