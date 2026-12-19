@@ -97,6 +97,54 @@ spec:
                 - maxShardsPerNode
                 - requiredHealth
                 type: object
+              scaleDown:
+                description: ScaleDown is off unless declared and enabled for this
+                  NodeSet.
+                properties:
+                  cooldownSeconds:
+                    default: 1800
+                    description: Cooldown after a completed or aborted removal, separate
+                      from scale-up cooldown.
+                    format: int32
+                    minimum: 600
+                    type: integer
+                  drainTimeoutSeconds:
+                    default: 7200
+                    description: A drain still in progress after this long is aborted.
+                    format: int32
+                    minimum: 600
+                    type: integer
+                  enabled:
+                    description: |-
+                      Enabled cannot be true while safety.blockScaleDown is true. Until the
+                      controller implements draining, blockScaleDown only accepts true.
+                    type: boolean
+                  maxProjectedCPUPercent:
+                    default: 80
+                    format: int32
+                    maximum: 80
+                    minimum: 1
+                    type: integer
+                  maxProjectedDiskPercent:
+                    default: 70
+                    format: int32
+                    maximum: 70
+                    minimum: 1
+                    type: integer
+                  maxProjectedHeapPercent:
+                    default: 75
+                    format: int32
+                    maximum: 75
+                    minimum: 1
+                    type: integer
+                  stabilizationSeconds:
+                    default: 1800
+                    description: Demand must stay below count for this long before
+                      a removal starts.
+                    format: int32
+                    minimum: 1800
+                    type: integer
+                type: object
               scaling:
                 properties:
                   convergenceTimeoutSeconds:
@@ -200,6 +248,9 @@ spec:
             x-kubernetes-validations:
             - message: targetRef is immutable; create another autoscaler
               rule: self.targetRef == oldSelf.targetRef
+            - message: scaleDown.enabled requires safety.blockScaleDown=false
+              rule: '!has(self.scaleDown) || !has(self.scaleDown.enabled) || !self.scaleDown.enabled
+                || !self.safety.blockScaleDown'
           status:
             properties:
               candidatePolicyHash:
@@ -280,6 +331,11 @@ spec:
               lastScaleTime:
                 format: date-time
                 type: string
+              lowDemandSince:
+                description: LowDemandSince starts the scale-down hysteresis; any
+                  demand >= count clears it.
+                format: date-time
+                type: string
               observedGeneration:
                 format: int64
                 type: integer
@@ -294,6 +350,38 @@ spec:
                   NodeSet, not ECK spec.count.
                 format: int32
                 type: integer
+              scaleDown:
+                description: ScaleDown records the single in-flight or last removal
+                  so a restart resumes it.
+                properties:
+                  finishedAt:
+                    description: FinishedAt is set for Removed and Aborted and starts
+                      the scale-down cooldown.
+                    format: date-time
+                    type: string
+                  fromReplicas:
+                    description: FromReplicas is the count before the decrement; the
+                      target is FromReplicas-1.
+                    format: int32
+                    type: integer
+                  phase:
+                    enum:
+                    - Draining
+                    - Removed
+                    - Aborted
+                    type: string
+                  reason:
+                    description: Reason is one of a fixed set of values, never free-form
+                      error text.
+                    type: string
+                  startedAt:
+                    format: date-time
+                    type: string
+                required:
+                - fromReplicas
+                - phase
+                - startedAt
+                type: object
               selector:
                 type: string
             required:

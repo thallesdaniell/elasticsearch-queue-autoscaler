@@ -141,6 +141,25 @@ func TestAPIServer(t *testing.T) {
 	if e = c.Update(ctx, invalid); e == nil {
 		t.Fatal("accepted scale down enablement")
 	}
+	invalid = a.DeepCopy()
+	invalid.Spec.ScaleDown = &api.ScaleDown{Enabled: true}
+	if e = c.Update(ctx, invalid); e == nil {
+		t.Fatal("accepted scaleDown.enabled while blockScaleDown=true")
+	}
+	invalid = a.DeepCopy()
+	invalid.Spec.ScaleDown = &api.ScaleDown{MaxProjectedDiskPercent: 71}
+	if e = c.Update(ctx, invalid); e == nil {
+		t.Fatal("accepted projected disk limit above ADR 0006")
+	}
+	declared := a.DeepCopy()
+	declared.Spec.ScaleDown = &api.ScaleDown{}
+	if e = c.Update(ctx, declared); e != nil {
+		t.Fatal(e)
+	}
+	if d := declared.Spec.ScaleDown; d.Enabled || d.StabilizationSeconds != 1800 || d.CooldownSeconds != 1800 || d.DrainTimeoutSeconds != 7200 || d.MaxProjectedDiskPercent != 70 || d.MaxProjectedHeapPercent != 75 || d.MaxProjectedCPUPercent != 80 {
+		t.Fatalf("scaleDown defaults not applied: %+v", d)
+	}
+	a = declared
 	a.Spec.Mode = "Auto"
 	if e = c.Update(ctx, a); e != nil {
 		t.Fatal(e)

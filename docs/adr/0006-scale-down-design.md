@@ -77,3 +77,16 @@ Métricas estáveis, sem rótulos de erro livre: operações iniciadas, concluí
 - Deletar Pods manualmente: contraria a regra de nunca substituir a reconciliação do ECK por operações diretas.
 - Node Shutdown API chamada diretamente: a documentação do Elasticsearch diz que a API é voltada ao uso indireto por ECK, ECE e Elastic Service, e que o uso direto não é suportado. Descartada para não depender de um contrato não suportado.
 - Scale down via HPA: o HPA não conhece o estado de shards nem a semântica de Data Nodes.
+
+## Implementação em etapas
+
+Etapa 1 (engine e API, sem mudança de comportamento):
+- `spec.scaleDown` por NodeSet, com defaults da ADR e limites que só podem ficar mais estritos. `enabled=true` é recusado enquanto `safety.blockScaleDown=true`, e `blockScaleDown` continua aceitando apenas `true`. Logo, a política pode ser declarada, mas não ativada.
+- `status.lowDemandSince` e `status.scaleDown` (`Draining`, `Removed`, `Aborted`) para retomar após restart.
+- `engine.PlanScaleDown` aplica os gates sobre a projeção após remover o nó de maior ordinal (o que o ECK remove), com a carga dele dividida igualmente entre os restantes. Motivos são valores fixos.
+- `engine.ProgressDrain` observa a drenagem e devolve `Removed` ou `Aborted` com motivo. Métrica ausente durante a drenagem não aborta; o `drainTimeoutSeconds` cobre esse caso.
+- `FuzzNoScaleDown` foi substituído por `FuzzDesiredNeverShrinks` (o caminho de scale up continua sem reduzir) e `FuzzScaleDownContract` (no máximo um nó, nunca abaixo de `minReplicas`, nunca com gate falhando).
+
+Etapa 2 (controller): coletar `_nodes/stats` (fs, jvm, os), réplicas, awareness e `_ilm/explain`; decrementar `count` por CAS; persistir o estado; métricas. Depende da pré-validação no lab.
+
+Ponto em aberto: as seções Falhas e cancelamento falam em "reverter a exclusão" de alocação, mas a decisão diz que o operator não altera regras de alocação. Sem exclusão, o abort se resume a decidir se o `count` volta ao valor anterior durante a migração, o que depende do primeiro item da pré-validação. Resolver antes da etapa 2.
