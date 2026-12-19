@@ -1,4 +1,4 @@
-// Package engine implements deterministic, scale-up-only decisions.
+// Package engine implements deterministic scaling decisions without side effects.
 package engine
 
 import (
@@ -14,6 +14,9 @@ func Validate(s api.ElasticsearchQueueAutoscalerSpec) error {
 	}
 	if !s.Safety.BlockScaleDown || s.Safety.MaxDiskUsedPercent < 1 || s.Safety.MaxDiskUsedPercent > 100 || s.Safety.MaxShardsPerNode < 1 || (s.Safety.RequiredHealth != "green" && s.Safety.RequiredHealth != "yellow") {
 		return fmt.Errorf("invalid safety configuration")
+	}
+	if e := validateScaleDown(s); e != nil {
+		return e
 	}
 	if s.Mode != "" && s.Mode != "Auto" && s.Mode != "Audit" && s.Mode != "DryRun" {
 		return fmt.Errorf("invalid mode")
@@ -93,17 +96,9 @@ func ScheduleFloor(now time.Time, windows []api.Schedule) (int32, error) {
 }
 
 // Desired never returns less than current, even when maxReplicas is lowered.
+// Removing nodes is decided only by PlanScaleDown.
 func Desired(current, requested, floor int32, c api.Scaling) int32 {
-	demand := int64(c.MinReplicas)
-	if int64(requested) > demand {
-		demand = int64(requested)
-	}
-	if int64(floor) > demand {
-		demand = int64(floor)
-	}
-	if demand > int64(c.MaxReplicas) {
-		demand = int64(c.MaxReplicas)
-	}
+	demand := int64(Demand(requested, floor, c))
 	if demand > int64(current)+int64(c.MaxStep) {
 		demand = int64(current) + int64(c.MaxStep)
 	}
@@ -111,4 +106,22 @@ func Desired(current, requested, floor int32, c api.Scaling) int32 {
 		demand = int64(current)
 	}
 	return int32(demand)
+}
+
+func validateScaleDown(s api.ElasticsearchQueueAutoscalerSpec) error {
+	d := s.ScaleDown
+	if d == nil {
+		return nil
+	}
+	// Until the controller drains nodes, blockScaleDown must stay true, so enabled must stay false.
+	if d.Enabled && s.Safety.BlockScaleDown {
+		return fmt.Errorf("scaleDown.enabled requires safety.blockScaleDown=false")
+	}
+	if d.StabilizationSeconds < 1800 || d.CooldownSeconds < 600 || d.DrainTimeoutSeconds < 600 ||
+		d.MaxProjectedDiskPercent < 1 || d.MaxProjectedDiskPercent > 70 ||
+		d.MaxProjectedHeapPercent < 1 || d.MaxProjectedHeapPercent > 75 ||
+		d.MaxProjectedCPUPercent < 1 || d.MaxProjectedCPUPercent > 80 {
+		return fmt.Errorf("invalid scaleDown configuration")
+	}
+	return nil
 }
