@@ -72,8 +72,9 @@ spec:
               safety:
                 properties:
                   blockScaleDown:
-                    enum:
-                    - true
+                    description: |-
+                      BlockScaleDown=true forbids any count decrease. Set it to false only
+                      together with an enabled scaleDown policy (ADR 0006).
                     type: boolean
                   maxDiskUsedPercent:
                     format: int32
@@ -110,16 +111,26 @@ spec:
                     format: int32
                     minimum: 600
                     type: integer
+                  drainBytesPerSecond:
+                    default: 10485760
+                    description: |-
+                      Conservative relocation throughput measured in this environment, in bytes
+                      per second. The lab measured ~13-17 MiB/s; do not reuse that value.
+                    format: int64
+                    minimum: 1048576
+                    type: integer
                   drainTimeoutSeconds:
                     default: 7200
-                    description: A drain still in progress after this long is aborted.
+                    description: |-
+                      A drain still in progress after this long is aborted. The effective
+                      timeout is extended to the bytes on the removed node divided by
+                      drainBytesPerSecond when that is longer.
                     format: int32
                     minimum: 600
                     type: integer
                   enabled:
-                    description: |-
-                      Enabled cannot be true while safety.blockScaleDown is true. Until the
-                      controller implements draining, blockScaleDown only accepts true.
+                    description: Enabled cannot be true while safety.blockScaleDown
+                      is true.
                     type: boolean
                   maxProjectedCPUPercent:
                     default: 80
@@ -253,6 +264,9 @@ spec:
             - message: scaleDown.enabled requires safety.blockScaleDown=false
               rule: '!has(self.scaleDown) || !has(self.scaleDown.enabled) || !self.scaleDown.enabled
                 || !self.safety.blockScaleDown'
+            - message: safety.blockScaleDown=false requires scaleDown.enabled=true
+              rule: self.safety.blockScaleDown || (has(self.scaleDown) && has(self.scaleDown.enabled)
+                && self.scaleDown.enabled)
           status:
             properties:
               candidatePolicyHash:
@@ -356,6 +370,11 @@ spec:
                 description: ScaleDown records the single in-flight or last removal
                   so a restart resumes it.
                 properties:
+                  drainTimeoutSeconds:
+                    description: DrainTimeoutSeconds is the effective timeout fixed
+                      when the decrement was written.
+                    format: int32
+                    type: integer
                   finishedAt:
                     description: FinishedAt is set for Removed and Aborted and starts
                       the scale-down cooldown.
@@ -365,6 +384,11 @@ spec:
                     description: FromReplicas is the count before the decrement; the
                       target is FromReplicas-1.
                     format: int32
+                    type: integer
+                  nodeBytes:
+                    description: NodeBytes is the disk used by the removed node when
+                      the decrement was written.
+                    format: int64
                     type: integer
                   phase:
                     enum:

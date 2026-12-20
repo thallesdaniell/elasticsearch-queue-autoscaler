@@ -25,8 +25,46 @@
 | HPA/ScaledObject sem métricas | Revisar scaler, autenticação, query, freshness e permissões /scale |
 | Stabilizing / Cooldown | Espera prevista; não reiniciar para tentar ignorar a proteção |
 | PatchRejected | Conferir conflito, admission/RBAC e writes concorrentes; próximo ciclo relê o alvo |
+| NoChange `scale down: <motivo>` | Gate de scale down bloqueando; o motivo é fixo (ver abaixo) |
+| ScaleDownStarted / ScaleDownDraining | Um nó está sendo drenado pelo ECK; acompanhe `_nodes/shutdown` e health |
+| ScaleDownCompleted | Nó removido com cluster green; começa o cooldown de scale down |
+| ScaleDownAborted | Drenagem abortada; `count` restaurado, exceto em `ExternalChange` |
 
 Se uma operação estiver presa, o timeout não libera novo scaling automaticamente. Corrija a causa. Não remova pending-count para esconder uma mudança revertida pelo GitOps. Para recuperação manual: coloque Audit, investigue disponibilidade e reconciliadores concorrentes, aplique um plano revisado via ECK, espere convergência e só então atualize/remova o marcador obsoleto de forma explícita.
+
+## Scale down (ADR 0006)
+
+Opt-in duplo por CR: `spec.scaleDown.enabled: true` e `spec.safety.blockScaleDown: false`. Um sem o outro é recusado pela API. A chave Elasticsearch precisa de `view_index_metadata` além de `monitor`.
+
+Fluxo: demanda abaixo de `count` por `stabilizationSeconds` (mínimo 1800). Em seguida, os gates sobre a projeção após remover o nó de maior ordinal, que é o nó que o ECK remove. Se todos passarem, o operador grava `status.scaleDown.phase=Draining` e só então decrementa `count` em 1 por CAS. O ECK drena pela Node Shutdown API e remove o Pod. O operador só observa e marca `Removed` quando os Pods e os nós do NodeSet chegam ao alvo, sem shards em movimento.
+
+Motivos de bloqueio (`NoChange: scale down: <motivo>`):
+
+| Motivo | Significado |
+|---|---|
+| Hysteresis / Cooldown | Espera prevista |
+| DemandNotLow / AtMinimum | Demanda ≥ count, ou count no mínimo |
+| MetricsMissing / MetricsStale | Coleta falhou (403 em `_ilm/explain` = falta `view_index_metadata`) |
+| Health / ShardsMoving / ILM | Cluster não green, shards em movimento ou ILM movendo dados de índice do NodeSet |
+| Replicas | Os nós restantes não comportam primário + réplicas de algum índice do NodeSet. O ECK **não** protege esse caso: no lab ele removeu o nó e deixou o cluster yellow |
+| Awareness | A remoção deixaria uma zona sem nó |
+| Disk / Heap / CPU / Shards | Projeção acima do limite. Disco projeta o store do nó removido dividido igualmente pelos restantes, mais o maior shard dele. Heap usa o pool old da JVM. CPU usa a amostra atual |
+
+Durante `Draining`, abortar restaura `count = fromReplicas` por CAS. Validado no lab: o ECK cancela o shutdown e mantém o Pod. Motivos de abort:
+
+| Motivo | Ação do operador |
+|---|---|
+| DemandIncreased | Restaura `count` |
+| Health | Restaura `count` (health não green durante a drenagem) |
+| DrainTimeout | Restaura `count`. O timeout é fixado no decremento: o maior entre `drainTimeoutSeconds` e o tamanho do store do nó dividido por `drainBytesPerSecond`. Meça a vazão real antes de ativar; o valor do lab não serve |
+| Cancelled | Restaura `count`. Disparado ao colocar a CR em Audit ou DryRun, ou ao desabilitar a política. Esse é o cancelamento manual, e a única escrita que Audit faz |
+| ExternalChange | Não escreve. Alguém alterou `count` durante a drenagem; investigue o outro writer |
+
+Métrica ausente durante a drenagem não aborta; o timeout cobre esse caso. Um restart do operador retoma pela `status.scaleDown`. Se o processo cair entre gravar `Draining` e o decremento, o ciclo seguinte encerra como `ExternalChange`, sem efeito.
+
+Métricas: `eqa_scale_down_total{phase,reason}` (Draining = iniciadas), `eqa_scale_down_projected_percent{resource}` e `eqa_scale_down_drain_seconds`.
+
+Antes de produção: snapshot restaurável validado, `drainBytesPerSecond` medido no ambiente real, histórico de demanda revisado e uma operação acompanhada em Auto com `minReplicas` conservador.
 
 ## Credenciais
 

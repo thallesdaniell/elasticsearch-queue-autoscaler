@@ -56,7 +56,8 @@ type Safety struct {
 	MaxDiskUsedPercent int32 `json:"maxDiskUsedPercent"`
 	// +kubebuilder:validation:Minimum=1
 	MaxShardsPerNode int32 `json:"maxShardsPerNode"`
-	// +kubebuilder:validation:Enum=true
+	// BlockScaleDown=true forbids any count decrease. Set it to false only
+	// together with an enabled scaleDown policy (ADR 0006).
 	BlockScaleDown bool `json:"blockScaleDown"`
 }
 
@@ -64,8 +65,7 @@ type Safety struct {
 // Thresholds apply to the state projected after removing one node. They can
 // only be made stricter than the ADR limits.
 type ScaleDown struct {
-	// Enabled cannot be true while safety.blockScaleDown is true. Until the
-	// controller implements draining, blockScaleDown only accepts true.
+	// Enabled cannot be true while safety.blockScaleDown is true.
 	Enabled bool `json:"enabled,omitempty"`
 	// Demand must stay below count for this long before a removal starts.
 	// +kubebuilder:default=1800
@@ -75,10 +75,17 @@ type ScaleDown struct {
 	// +kubebuilder:default=1800
 	// +kubebuilder:validation:Minimum=600
 	CooldownSeconds int32 `json:"cooldownSeconds,omitempty"`
-	// A drain still in progress after this long is aborted.
+	// A drain still in progress after this long is aborted. The effective
+	// timeout is extended to the bytes on the removed node divided by
+	// drainBytesPerSecond when that is longer.
 	// +kubebuilder:default=7200
 	// +kubebuilder:validation:Minimum=600
 	DrainTimeoutSeconds int32 `json:"drainTimeoutSeconds,omitempty"`
+	// Conservative relocation throughput measured in this environment, in bytes
+	// per second. The lab measured ~13-17 MiB/s; do not reuse that value.
+	// +kubebuilder:default=10485760
+	// +kubebuilder:validation:Minimum=1048576
+	DrainBytesPerSecond int64 `json:"drainBytesPerSecond,omitempty"`
 	// +kubebuilder:default=70
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=70
@@ -95,6 +102,7 @@ type ScaleDown struct {
 
 // +kubebuilder:validation:XValidation:rule="self.targetRef == oldSelf.targetRef",message="targetRef is immutable; create another autoscaler"
 // +kubebuilder:validation:XValidation:rule="!has(self.scaleDown) || !has(self.scaleDown.enabled) || !self.scaleDown.enabled || !self.safety.blockScaleDown",message="scaleDown.enabled requires safety.blockScaleDown=false"
+// +kubebuilder:validation:XValidation:rule="self.safety.blockScaleDown || (has(self.scaleDown) && has(self.scaleDown.enabled) && self.scaleDown.enabled)",message="safety.blockScaleDown=false requires scaleDown.enabled=true"
 type ElasticsearchQueueAutoscalerSpec struct {
 	TargetRef TargetRef `json:"targetRef"`
 	Sources   Sources   `json:"sources,omitempty"`
@@ -122,6 +130,10 @@ type ScaleDownStatus struct {
 	// FromReplicas is the count before the decrement; the target is FromReplicas-1.
 	FromReplicas int32       `json:"fromReplicas"`
 	StartedAt    metav1.Time `json:"startedAt"`
+	// NodeBytes is the disk used by the removed node when the decrement was written.
+	NodeBytes int64 `json:"nodeBytes,omitempty"`
+	// DrainTimeoutSeconds is the effective timeout fixed when the decrement was written.
+	DrainTimeoutSeconds int32 `json:"drainTimeoutSeconds,omitempty"`
 	// FinishedAt is set for Removed and Aborted and starts the scale-down cooldown.
 	FinishedAt *metav1.Time `json:"finishedAt,omitempty"`
 }
