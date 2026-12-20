@@ -60,7 +60,41 @@ type Safety struct {
 	BlockScaleDown bool `json:"blockScaleDown"`
 }
 
+// ScaleDown is the opt-in policy for removing one data node at a time (ADR 0006).
+// Thresholds apply to the state projected after removing one node. They can
+// only be made stricter than the ADR limits.
+type ScaleDown struct {
+	// Enabled cannot be true while safety.blockScaleDown is true. Until the
+	// controller implements draining, blockScaleDown only accepts true.
+	Enabled bool `json:"enabled,omitempty"`
+	// Demand must stay below count for this long before a removal starts.
+	// +kubebuilder:default=1800
+	// +kubebuilder:validation:Minimum=1800
+	StabilizationSeconds int32 `json:"stabilizationSeconds,omitempty"`
+	// Cooldown after a completed or aborted removal, separate from scale-up cooldown.
+	// +kubebuilder:default=1800
+	// +kubebuilder:validation:Minimum=600
+	CooldownSeconds int32 `json:"cooldownSeconds,omitempty"`
+	// A drain still in progress after this long is aborted.
+	// +kubebuilder:default=7200
+	// +kubebuilder:validation:Minimum=600
+	DrainTimeoutSeconds int32 `json:"drainTimeoutSeconds,omitempty"`
+	// +kubebuilder:default=70
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=70
+	MaxProjectedDiskPercent int32 `json:"maxProjectedDiskPercent,omitempty"`
+	// +kubebuilder:default=75
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=75
+	MaxProjectedHeapPercent int32 `json:"maxProjectedHeapPercent,omitempty"`
+	// +kubebuilder:default=80
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=80
+	MaxProjectedCPUPercent int32 `json:"maxProjectedCPUPercent,omitempty"`
+}
+
 // +kubebuilder:validation:XValidation:rule="self.targetRef == oldSelf.targetRef",message="targetRef is immutable; create another autoscaler"
+// +kubebuilder:validation:XValidation:rule="!has(self.scaleDown) || !has(self.scaleDown.enabled) || !self.scaleDown.enabled || !self.safety.blockScaleDown",message="scaleDown.enabled requires safety.blockScaleDown=false"
 type ElasticsearchQueueAutoscalerSpec struct {
 	TargetRef TargetRef `json:"targetRef"`
 	Sources   Sources   `json:"sources,omitempty"`
@@ -74,9 +108,22 @@ type ElasticsearchQueueAutoscalerSpec struct {
 	RequestedReplicas int32   `json:"requestedReplicas"`
 	Scaling           Scaling `json:"scaling"`
 	Safety            Safety  `json:"safety"`
+	// ScaleDown is off unless declared and enabled for this NodeSet.
+	ScaleDown *ScaleDown `json:"scaleDown,omitempty"`
 	// +kubebuilder:default=Audit
 	// +kubebuilder:validation:Enum=Audit;DryRun;Auto
 	Mode string `json:"mode,omitempty"`
+}
+type ScaleDownStatus struct {
+	// +kubebuilder:validation:Enum=Draining;Removed;Aborted
+	Phase string `json:"phase"`
+	// Reason is one of a fixed set of values, never free-form error text.
+	Reason string `json:"reason,omitempty"`
+	// FromReplicas is the count before the decrement; the target is FromReplicas-1.
+	FromReplicas int32       `json:"fromReplicas"`
+	StartedAt    metav1.Time `json:"startedAt"`
+	// FinishedAt is set for Removed and Aborted and starts the scale-down cooldown.
+	FinishedAt *metav1.Time `json:"finishedAt,omitempty"`
 }
 type ElasticsearchQueueAutoscalerStatus struct {
 	ObservedGeneration  int64        `json:"observedGeneration,omitempty"`
@@ -88,6 +135,10 @@ type ElasticsearchQueueAutoscalerStatus struct {
 	CandidateSince      *metav1.Time `json:"candidateSince,omitempty"`
 	CandidateReplicas   int32        `json:"candidateReplicas,omitempty"`
 	CandidatePolicyHash string       `json:"candidatePolicyHash,omitempty"`
+	// LowDemandSince starts the scale-down hysteresis; any demand >= count clears it.
+	LowDemandSince *metav1.Time `json:"lowDemandSince,omitempty"`
+	// ScaleDown records the single in-flight or last removal so a restart resumes it.
+	ScaleDown *ScaleDownStatus `json:"scaleDown,omitempty"`
 	// Replicas counts non-terminating Pods in the selected NodeSet, not ECK spec.count.
 	Replicas      int32  `json:"replicas"`
 	ReadyReplicas int32  `json:"readyReplicas"`

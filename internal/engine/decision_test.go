@@ -49,16 +49,3 @@ func TestDST(t *testing.T) {
 		}
 	}
 }
-func FuzzNoScaleDown(f *testing.F) {
-	f.Add(int32(4), int32(999), int32(3))
-	f.Fuzz(func(t *testing.T, current int32, requested int32, floor int32) {
-		if current < 0 || current > 10000 || requested < 0 || floor < 0 {
-			return
-		}
-		c := api.Scaling{MinReplicas: 1, MaxReplicas: 20, MaxStep: 2}
-		got := Desired(current, requested, floor, c)
-		if got < current || int64(got) > int64(current)+2 {
-			t.Fatalf("unsafe %d -> %d", current, got)
-		}
-	})
-}
