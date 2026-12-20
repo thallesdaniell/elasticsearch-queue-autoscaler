@@ -3,3 +3,4 @@
 .env
 *.key
 __pycache__/
+hack/local/results/

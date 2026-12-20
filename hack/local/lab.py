@@ -146,7 +146,9 @@ def up():
     kube('wait', '--for=condition=Established', 'crd/elasticsearchqueueautoscalers.autoscaling.queue-autoscaler.io', '--timeout=60s')
     def nodeset(name, roles, memory):
         return {'name': name, 'count': 1, 'config': {'node.roles': roles, 'node.store.allow_mmap': False},
+                # Auto heap (~60% of 1Gi) plus direct memory exceeds the limit and gets OOMKilled.
                 'podTemplate': {'spec': {'containers': [{'name': 'elasticsearch',
+                     'env': [{'name': 'ES_JAVA_OPTS', 'value': '-Xms384m -Xmx384m'}],
                      'resources': {'requests': {'cpu': '250m', 'memory': memory}, 'limits': {'memory': memory}}}],
                      'volumes': [{'name': 'elasticsearch-data', 'emptyDir': {}}]}}}
     # Disposable storage and a single master are intentional lab-only settings.
@@ -264,24 +266,218 @@ def scenario():
         patch(RESOURCE, 'search-queue', {'spec': {'mode': 'Audit'}})
 
 
+# --- ADR 0006 pre-validation: workload and ECK downscale experiments ---------
+# These act on ECK directly (not through this operator) to learn how ECK drains
+# a data node. The operator stays in Audit so it never competes for count.
+DATA_SET = 'search-es-hot-data'
+RESULTS = ROOT / 'hack/local/results'
+
+
+def workload():
+    code = (ROOT / 'hack/local/loadgen.py').read_text()
+    apply({'apiVersion': 'v1', 'kind': 'ConfigMap', 'metadata': {'name': 'loadgen-code', 'namespace': NS},
+           'data': {'loadgen.py': code}})
+    for name, mode, replicas in (('es-toolbox', 'idle', 1), ('loadgen', 'load', 0)):
+        d = deployment(name, 'python:3.12-alpine', command=['python', '/app/loadgen.py', mode],
+                       resources={'requests': {'cpu': '100m', 'memory': '128Mi'}, 'limits': {'memory': '256Mi'}},
+                       volumeMounts=[{'name': 'code', 'mountPath': '/app', 'readOnly': True},
+                                     {'name': 'auth', 'mountPath': '/auth', 'readOnly': True},
+                                     {'name': 'ca', 'mountPath': '/ca', 'readOnly': True}])
+        d['spec']['replicas'] = replicas
+        d['spec']['template']['spec']['volumes'] = [
+            {'name': 'code', 'configMap': {'name': 'loadgen-code'}},
+            {'name': 'auth', 'secret': {'secretName': 'search-es-elastic-user'}},
+            {'name': 'ca', 'secret': {'secretName': 'search-es-http-certs-public'}}]
+        apply(d)
+    # ConfigMap volumes refresh lazily; restart so new code is used immediately.
+    kube('-n', NS, 'rollout', 'restart', 'deployment/es-toolbox', 'deployment/loadgen')
+    kube('-n', NS, 'rollout', 'status', 'deployment/es-toolbox', '--timeout=180s')
+
+
+def es(method, path, body=None):
+    out = kube('-n', NS, 'exec', 'deploy/es-toolbox', '--', 'python', '/app/loadgen.py', 'api', method, path,
+               json.dumps(body) if body is not None else '')
+    res = json.loads(out)
+    if res['status'] >= 300:
+        raise RuntimeError(f'{method} {path}: HTTP {res["status"]}')
+    return res['body']
+
+
+def seed(env=None):
+    args = ['-n', NS, 'exec', 'deploy/es-toolbox', '--', 'env'] + [f'{k}={v}' for k, v in (env or {}).items()]
+    print(kube(*args, 'python', '/app/loadgen.py', 'seed').strip(), flush=True)
+
+
+def set_load(on):
+    kube('-n', NS, 'scale', 'deployment/loadgen', f'--replicas={1 if on else 0}')
+    if on:
+        kube('-n', NS, 'rollout', 'status', 'deployment/loadgen', '--timeout=180s')
+
+
+def load_stats(since):
+    out = kube('-n', NS, 'logs', 'deployment/loadgen', f'--since-time={since}')
+    return [json.loads(line) for line in out.splitlines() if line.startswith('{')]
+
+
+def set_count(n):
+    es_obj = get('elasticsearch', 'search')
+    i = next(i for i, s in enumerate(es_obj['spec']['nodeSets']) if s['name'] == 'hot-data')
+    kube('-n', NS, 'patch', 'elasticsearch', 'search', '--type=json',
+         '-p', json.dumps([{'op': 'replace', 'path': f'/spec/nodeSets/{i}/count', 'value': n}]))
+
+
+def data_pods():
+    items = json.loads(kube('-n', NS, 'get', 'pods', '-l',
+                            f'elasticsearch.k8s.elastic.co/statefulset-name={DATA_SET}', '-o', 'json'))['items']
+    return {p['metadata']['name']: p['metadata']['uid'] for p in items if not p['metadata'].get('deletionTimestamp')}
+
+
+def snapshot(start):
+    h = es('GET', '/_cluster/health')
+    shutdown = es('GET', '/_nodes/shutdown').get('nodes', [])
+    return {'t': round(time.monotonic() - start, 1), 'count': count(), 'pods': sorted(data_pods()),
+            'health': h['status'], 'relocating': h['relocating_shards'], 'initializing': h['initializing_shards'],
+            'unassigned': h['unassigned_shards'],
+            'shutdown': [{'node': s.get('node_id', '')[:8], 'type': s.get('type'), 'status': s.get('status'),
+                          'remaining': s.get('shard_migration', {}).get('shard_migrations_remaining')}
+                         for s in shutdown]}
+
+
+def observe(start, timeline, until, seconds, label):
+    print(f'Observing: {label}', flush=True)
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            snap = snapshot(start)
+        except RuntimeError as exc:
+            snap = {'t': round(time.monotonic() - start, 1), 'error': str(exc)[:200]}
+        timeline.append(snap)
+        print(json.dumps(snap), flush=True)
+        if 'error' not in snap and until(snap):
+            return snap
+        time.sleep(5)
+    return None
+
+
+def ensure_data_nodes(n):
+    if count() != n:
+        set_count(n)
+    wait(f'{n} data nodes green', lambda: count() == n and len(data_pods()) == n and ready(), 900)
+
+
+def allocation():
+    rows = es('GET', '/_cat/allocation?format=json&bytes=b&h=node,shards,disk.indices')
+    return {r['node']: {'shards': int(r['shards']), 'bytes': int(r['disk.indices'] or 0)} for r in rows if r['node'] != 'UNASSIGNED'}
+
+
+def save(name, result):
+    RESULTS.mkdir(exist_ok=True)
+    path = RESULTS / f'{name}-{datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")}.json'
+    path.write_text(json.dumps(result, indent=2))
+    print(f'Result: {path}', flush=True)
+
+
+def experiment(name, with_load):
+    if get(RESOURCE, 'search-queue')['spec']['mode'] != 'Audit':
+        raise RuntimeError('Experiments require the operator in Audit so only the experiment writes count.')
+    ensure_data_nodes(3)
+    start, timeline = time.monotonic(), []
+    since = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    result = {'experiment': name, 'load': with_load, 'started_at': since, 'allocation_before': allocation(),
+              'docs_before': es('GET', '/contacts/_count')['count']}
+    victim = f'{DATA_SET}-2'
+    if with_load:
+        set_load(True)
+        time.sleep(30)
+    try:
+        if name == 'scaleup-during-drain':
+            uid = data_pods()[victim]
+            set_count(2)
+            moving = observe(start, timeline, lambda s: s['relocating'] > 0 or s['shutdown'], 300, 'drain starts')
+            result['drain_started'] = moving is not None
+            time.sleep(10)
+            set_count(3)
+            result['count_restored_at'] = round(time.monotonic() - start, 1)
+            end = observe(start, timeline, lambda s: s['count'] == 3 and len(s['pods']) == 3 and s['health'] == 'green'
+                          and not s['shutdown'] and s['relocating'] == 0, 900, 'cluster settles at 3')
+            result['settled'] = end is not None
+            result['victim_pod_replaced'] = data_pods().get(victim) != uid
+        elif name == 'drain-time':
+            moved = allocation().get(victim, {})
+            set_count(2)
+            end = observe(start, timeline, lambda s: len(s['pods']) == 2 and s['health'] == 'green' and s['relocating'] == 0
+                          and s['initializing'] == 0, 1800, 'node removed and green')
+            result['completed'] = end is not None
+            if end:
+                result['seconds'] = end['t']
+                result['victim_bytes'] = moved.get('bytes', 0)
+                result['victim_shards'] = moved.get('shards', 0)
+                result['mib_per_second'] = round(moved.get('bytes', 0) / 2**20 / max(end['t'], 1), 2)
+        elif name == 'replicas-block':
+            es('PUT', '/percolates/_settings', {'index': {'number_of_replicas': 2}})
+            wait('percolates replicas=2 green', ready, 600)
+            set_count(2)
+            # Expected from ECK docs: migration cannot complete, so the Pod must stay.
+            observe(start, timeline, lambda s: len(s['pods']) == 2, 300, 'does ECK remove the node anyway?')
+            result['pods_after_wait'] = sorted(data_pods())
+            result['node_removed'] = len(result['pods_after_wait']) == 2
+            if result['node_removed']:
+                # The Pod disappears before Elasticsearch notices the node left; watch the aftermath.
+                observe(start, timeline, lambda s: False, 120, 'health after the node left')
+                result['health_after_removal'] = es('GET', '/_cluster/health')['status']
+                result['percolates_shards_after_removal'] = es(
+                    'GET', '/_cat/shards/percolates?format=json&h=shard,prirep,state,node')
+            result['eck_events'] = kube('-n', NS, 'get', 'events', '--field-selector', 'involvedObject.name=search',
+                                        '-o', 'custom-columns=TIME:.lastTimestamp,REASON:.reason,MSG:.message').splitlines()[-15:]
+            set_count(3)
+            es('PUT', '/percolates/_settings', {'index': {'number_of_replicas': 1}})
+        else:
+            raise RuntimeError(f'unknown experiment {name}')
+    finally:
+        result['timeline'] = timeline
+        if with_load:
+            result['load_stats'] = load_stats(since)
+            set_load(False)
+        try:
+            result['docs_after'] = es('GET', '/contacts/_count')['count']
+            result['health_after'] = es('GET', '/_cluster/health')['status']
+        except RuntimeError as exc:
+            result['after_error'] = str(exc)[:200]
+        save(name, result)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['up', 'test', 'status', 'backlog', 'down'])
-    parser.add_argument('value', type=int, nargs='?')
+    parser.add_argument('action', choices=['up', 'test', 'status', 'backlog', 'down', 'workload', 'seed', 'load',
+                                           'experiment'])
+    parser.add_argument('value', nargs='?')
+    parser.add_argument('--load', action='store_true', help='run the contacts/percolates workload during an experiment')
+    parser.add_argument('--docs', type=int, help='contacts to seed (default 200000)')
     args = parser.parse_args()
     if args.action == 'up':
         up()
     elif args.action == 'test':
         scenario()
     elif args.action == 'backlog':
-        if args.value is None:
+        if args.value is None or not args.value.isdigit():
             parser.error('backlog requires a numeric value')
-        backlog(args.value)
+        backlog(int(args.value))
     elif args.action == 'status':
         print(kube('-n', NS, 'get', 'elasticsearch,elasticsearchqueueautoscaler,scaledobject,hpa,pods'))
+    elif args.action == 'workload':
+        workload()
+    elif args.action == 'seed':
+        seed({'SEED_DOCS': args.docs} if args.docs else None)
+    elif args.action == 'load':
+        if args.value not in ('on', 'off'):
+            parser.error('load requires on or off')
+        set_load(args.value == 'on')
+    elif args.action == 'experiment':
+        if args.value not in ('scaleup-during-drain', 'drain-time', 'replicas-block'):
+            parser.error('experiment requires scaleup-during-drain, drain-time or replicas-block')
+        experiment(args.value, args.load)
     else:
         compose('down', '--volumes', capture=False)
-
 
 if __name__ == '__main__':
     try:

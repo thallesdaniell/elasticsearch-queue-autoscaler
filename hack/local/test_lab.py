@@ -1,4 +1,5 @@
 import importlib.util
+import json
 from pathlib import Path
 import tempfile
 import threading
@@ -16,7 +17,7 @@ def load(name):
     return module
 
 
-lab, exporter = load('lab'), load('exporter')
+lab, exporter, loadgen = load('lab'), load('exporter'), load('loadgen')
 
 
 class LocalLabTests(unittest.TestCase):
@@ -67,6 +68,40 @@ class LocalLabTests(unittest.TestCase):
             self.assertFalse(lab.decision('DryRun'))
             obj['status']['conditions'][0]['observedGeneration'] = 4
             self.assertTrue(lab.decision('DryRun'))
+
+
+
+    def test_loadgen_tenants_are_deterministic_and_skewed(self):
+        self.assertEqual([loadgen.tenant_of(n) for n in range(50)], [loadgen.tenant_of(n) for n in range(50)])
+        tenants = [loadgen.tenant_of(n) for n in range(20000)]
+        self.assertTrue(all(1 <= t <= loadgen.TENANTS for t in tenants))
+        top = tenants.count(1) / len(tenants)
+        self.assertGreater(top, 0.05, 'Zipf head tenant should hold a large share, like the default cluster')
+
+    def test_loadgen_percentile(self):
+        self.assertIsNone(loadgen.percentile([], 99))
+        self.assertEqual(loadgen.percentile([5, 1, 3], 50), 3)
+        self.assertEqual(loadgen.percentile(list(range(1, 101)), 99), 99)
+
+    def test_stored_queries_are_scoped_to_their_tenant(self):
+        import random
+        tenant, doc = loadgen.stored_query(0, random.Random(1))
+        self.assertEqual(doc['tenant_id'], str(tenant))
+        self.assertIn({'term': {'tenant_id': str(tenant)}}, doc['query']['bool']['filter'])
+
+    def test_experiment_requires_audit(self):
+        with patch.object(lab, 'get', return_value={'spec': {'mode': 'Auto'}}), \
+             patch.object(lab, 'set_count') as scale:
+            with self.assertRaises(RuntimeError):
+                lab.experiment('drain-time', False)
+            scale.assert_not_called()
+
+    def test_set_count_patches_only_the_data_nodeset(self):
+        es = {'spec': {'nodeSets': [{'name': 'master', 'count': 1}, {'name': 'hot-data', 'count': 3}]}}
+        with patch.object(lab, 'get', return_value=es), patch.object(lab, 'kube') as kube:
+            lab.set_count(2)
+            body = kube.call_args.args[-1]
+            self.assertEqual(json.loads(body), [{'op': 'replace', 'path': '/spec/nodeSets/1/count', 'value': 2}])
 
 
 if __name__ == '__main__':
