@@ -76,6 +76,28 @@ Mudar backlog não ativa Auto nem retoma um KEDA pausado. Após `test`, prefira 
 
 Se falhar, examine conditions da CR, HPA, eventos e Pods, especialmente `Pending`, `OOMKilled`, falhas de download e capacidade de memória. Timeouts são falhas do teste, não resultados aprovados.
 
+## Pré-validação de scale down (ADR 0006)
+
+Experimentos que alteram o `count` do ECK **diretamente**, sem este operador, para medir como o ECK drena um Data Node. O operador precisa estar em Audit; os comandos recusam outro modo. Rode logo após `up`, não depois de `test`.
+
+```bash
+python3 hack/local/lab.py workload           # toolbox + gerador de carga (parado)
+python3 hack/local/lab.py seed --docs 200000 # índices contacts e percolates
+python3 hack/local/lab.py experiment drain-time --load
+python3 hack/local/lab.py experiment scaleup-during-drain --load
+python3 hack/local/lab.py experiment replicas-block
+```
+
+A carga imita o contact-engine: em `contacts`, bulk `update` com script Painless, `_id` por contato, `routing=tenant_id` e `retry_on_conflict`; em `percolates`, queries percolator por tenant buscadas com `routing`. Os tenants seguem Zipf, então poucos tenants concentram os dados e os shards ficam desiguais, como no cluster `default`. Os números de escala (`--docs`, `FILLER_BYTES`, `QUERIES`) são de laboratório.
+
+| Experimento | O que mede |
+|---|---|
+| `drain-time` | Tempo de 3→2 nós com dados e MiB/s migrados do nó removido (`search-es-hot-data-2`); latência e 429 da carga durante a drenagem |
+| `scaleup-during-drain` | Volta o `count` para 3 no meio da migração: se o ECK cancela o shutdown, se o Pod é recriado e se o cluster estabiliza green |
+| `replicas-block` | `percolates` com réplicas=2 em 3 nós e redução para 2: se o ECK remove o nó mesmo assim ou espera |
+
+Cada execução grava a linha do tempo (health, shards em movimento, `_nodes/shutdown`, Pods) em `hack/local/results/` (ignorado pelo Git). O gerador de carga e o toolbox usam o usuário `elastic` do ECK: aceitável só neste laboratório descartável.
+
 ## Credenciais e KEDA customizado
 
 | Acesso | Responsável |
