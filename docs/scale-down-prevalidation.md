@@ -49,6 +49,18 @@ Isso contradiz a expectativa da ADR, baseada na documentação do ECK, de que "a
 
 Na primeira execução, a observação parou quando o Pod sumiu, antes de o ES perceber a saída do nó, e registrou green. O experimento agora observa 2 minutos depois da remoção.
 
+## Reprodução
+
+Segunda execução completa no mesmo dia, em laboratório recriado do zero (`down`, `up`), depois do cenário original `test`, que passou:
+
+| Experimento | 1ª execução | 2ª execução |
+|---|---|---|
+| `drain-time` | 67,5 s; 1,18 GB; ~16,7 MiB/s; p99 bulk até 248 ms | 68,8 s; 0,93 GB; ~12,9 MiB/s; p99 bulk até 368 ms |
+| `scaleup-during-drain` | Shutdown cancelado; Pod mantido; green | Igual |
+| `replicas-block` | Nó removido; yellow; 3 réplicas sem alocação | Igual |
+
+Em todas as execuções: 0 erros, 0 respostas 429, 300 mil documentos preservados e green após restaurar 3 nós.
+
 ## Implicações para a etapa 2
 
 1. Abort = restaurar `count` por CAS. Validado.
