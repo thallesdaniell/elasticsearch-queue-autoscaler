@@ -1,6 +1,6 @@
 # ADR 0006: desenho de scale down para Data Nodes
 
-Status: aceita em 2026-12-16 para implementação. Pré-validação no lab pendente. Evolui a ADR 0003, que permanece como registro da decisão de adiar a redução no MVP.
+Status: aceita em 2026-12-16 para implementação. Pré-validação no lab concluída em 2026-12-20 (docs/scale-down-prevalidation.md); etapa 2 implementada. Evolui a ADR 0003, que permanece como registro da decisão de adiar a redução no MVP.
 
 Contexto: o MVP só aumenta `count` e nunca reduz (ADR 0003). O custo do pico permanece até intervenção manual (docs/SPEC.md). Para reduzir Data Nodes com segurança é preciso drenar shards antes de remover o nó, respeitar ILM e manter o cluster em estado saudável durante toda a operação. Reduzir `count` sem evacuação pode perder réplicas ou disparar recovery em cascata.
 
@@ -47,12 +47,13 @@ Pré-validação obrigatória antes do aceite, no lab:
 
 ## Falhas
 
-- Relocação travada além de `drainTimeoutSeconds`: aborta e reverte a exclusão.
+- Relocação travada além do timeout efetivo: aborta e restaura `count`.
 - Health cai para `yellow` ou `red` durante a evacuação: aborta.
 - Demanda volta a subir durante a operação: aborta, porque remover nó em pico é o pior caso.
 - Restart do operator: retoma pelo `status`.
 - Conflito de `resourceVersion`: o CAS existente rejeita a escrita, e o reconcile seguinte reavalia.
-- Cancelamento manual via modo `Audit`: reverte a exclusão de alocação e não remove nada.
+- Cancelamento manual via modo `Audit` (ou `DryRun`, ou desabilitando a política): restaura `count` e não remove nada.
+- `count` alterado por outro writer durante a drenagem: encerra como `Aborted/ExternalChange` sem escrever.
 
 ## Observabilidade
 
@@ -89,4 +90,31 @@ Etapa 1 (engine e API, sem mudança de comportamento):
 
 Etapa 2 (controller): coletar `_nodes/stats` (fs, jvm, os), réplicas, awareness e `_ilm/explain`; decrementar `count` por CAS; persistir o estado; métricas. Depende da pré-validação no lab.
 
-Ponto em aberto: as seções Falhas e cancelamento falam em "reverter a exclusão" de alocação, mas a decisão diz que o operator não altera regras de alocação. Sem exclusão, o abort se resume a decidir se o `count` volta ao valor anterior durante a migração, o que depende do primeiro item da pré-validação. Resolver antes da etapa 2.
+Ponto resolvido pela pré-validação: não há exclusão de alocação. O ECK drena pela Node Shutdown API e, quando `count` volta ao valor anterior, cancela o shutdown sem recriar o Pod. Abortar é restaurar `count = fromReplicas` por CAS.
+
+Etapa 2 (implementada):
+- Opt-in duplo: `blockScaleDown` passa a aceitar `false`, mas só junto com `scaleDown.enabled=true`, e vice-versa (CEL e `engine.Validate`).
+- Coleta em `safety.State`:
+  - `_cluster/health` e `_cluster/settings` (awareness);
+  - `_nodes/stats` com fs, jvm (pool old), os e `indices.store`;
+  - `_cat/shards` (shards por nó, maior shard e réplicas efetivas dos índices do NodeSet, inclusive cópias não alocadas);
+  - `_all/_ilm/explain`.
+
+  Exige `view_index_metadata` na chave; sem ele, `MetricsMissing`.
+- Ajustes da engine a partir do lab:
+  - a projeção de disco usa o store do nó removido, não o filesystem (com `emptyDir`, o filesystem é do host), e soma o maior shard dele à divisão igual;
+  - o heap usa o pool old, porque o heap total oscilou entre 34% e 83% em idle por garbage da young gen;
+  - o timeout de drenagem é fixado no decremento como `max(drainTimeoutSeconds, store/drainBytesPerSecond)`.
+- Controller:
+  - grava `Draining` no status antes do decremento por CAS;
+  - retoma a drenagem antes das verificações de convergência;
+  - em abort, restaura `count`, exceto em `ExternalChange`;
+  - métricas `eqa_scale_down_*`.
+- Validado no lab com o operador em Auto:
+  - remoção 3 → 2 em ~75 s, green o tempo todo;
+  - abort por demanda no meio da drenagem, com carga (count restaurado no mesmo ciclo, shutdown cancelado, Pod mantido, 0 erros e 0 respostas 429);
+  - gate de réplicas bloqueando com `percolates` em 2 réplicas;
+  - 403 em `_ilm/explain` bloqueando com `MetricsMissing`;
+  - Pod do operador apagado no meio da drenagem: o novo Pod retomou pelo `status` e concluiu `Removed`, sem segundo decremento.
+
+Pendentes antes de produção: restauração de snapshot validada e medição de `drainBytesPerSecond` no ambiente real.

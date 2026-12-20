@@ -44,7 +44,7 @@ Scale down, tracing OpenTelemetry e instalação automática do KEDA não estão
 ## Instalação
 
 1. Instale ECK e KEDA separadamente. Disponibilize Elasticsearch estável, Pods/PVCs e capacidade Kubernetes. Os exemplos KEDA seguem o contrato documentado em 2.21; homologue a versão instalada.
-2. Configure API key Elasticsearch com privilégio de cluster `monitor` e de índices `monitor` para `/_cat/shards`, sem privilégios de escrita. A visão de shards deve cobrir todos os índices do cluster, inclusive restritos quando existentes; veja [credenciais](docs/local-lab.md#credenciais-e-keda-customizado). Monte o campo `encoded` no Secret `eqa-es-monitor`, chave `api-key`; monte a CA pública ECK.
+2. Configure API key Elasticsearch com privilégio de cluster `monitor` e de índices `monitor` para `/_cat/shards`, sem privilégios de escrita. Para scale down (ADR 0006), acrescente o privilégio de índices `view_index_metadata`, exigido por `_ilm/explain`; sem ele, o gate falha fechado com `MetricsMissing`. A visão de shards deve cobrir todos os índices do cluster, inclusive restritos quando existentes; veja [credenciais](docs/local-lab.md#credenciais-e-keda-customizado). Monte o campo `encoded` no Secret `eqa-es-monitor`, chave `api-key`; monte a CA pública ECK.
 3. Faça build/publicação da sua imagem antes do deploy. O repositório contém pipeline de release, mas não pressupõe uma imagem v0.2.0 já publicada.
 4. Revise `targetNames`, imagem, namespace e permissões. Uma instalação por namespace e uma CR por NodeSet autorizado; múltiplos NodeSets podem compartilhar o mesmo Elasticsearch, com operações serializadas. Uma CA/API key é configurada por instalação.
 

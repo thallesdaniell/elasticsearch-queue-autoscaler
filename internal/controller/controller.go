@@ -42,8 +42,13 @@ var replicas = prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "eqa_replicas",
 
 var lastReconcile = prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "eqa_last_reconcile_timestamp_seconds", Help: "Last decision timestamp per autoscaler."}, []string{"namespace", "autoscaler"})
 var pendingSeconds = prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "eqa_pending_seconds", Help: "Time continuously waiting for cluster convergence; zero when converged."}, []string{"namespace", "autoscaler"})
+var scaleDowns = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "eqa_scale_down_total", Help: "Scale-down operations by phase (Draining=started, Removed, Aborted) and fixed reason."}, []string{"phase", "reason"})
+var projected = prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "eqa_scale_down_projected_percent", Help: "Worst remaining node after removing one node, per gate resource."}, []string{"namespace", "autoscaler", "resource"})
+var drainSeconds = prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "eqa_scale_down_drain_seconds", Help: "Elapsed time of the in-flight drain; zero when none."}, []string{"namespace", "autoscaler"})
 
-func init() { metrics.Registry.MustRegister(decisions, replicas, lastReconcile, pendingSeconds) }
+func init() {
+	metrics.Registry.MustRegister(decisions, replicas, lastReconcile, pendingSeconds, scaleDowns, projected, drainSeconds)
+}
 
 type Reconciler struct {
 	client.Client
@@ -167,6 +172,57 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 	a.Status.CurrentReplicas = current
 	a.Status.DesiredReplicas = current
+	endpoint := fmt.Sprintf("https://%s-es-http.%s.svc:9200", es.GetName(), es.GetNamespace())
+	prefix := es.GetName() + "-es-" + a.Spec.TargetRef.NodeSet + "-"
+	observe := func() *engine.ClusterState {
+		state, err := r.Safety.State(ctx, endpoint, prefix)
+		if err != nil {
+			ctrl.LoggerFrom(ctx).Info("scale-down state unavailable", "error", err.Error())
+			return nil
+		}
+		state.ObservedAt = now // collected synchronously in this reconcile
+		return state
+	}
+	// An in-flight drain is resumed from status before any convergence check:
+	// during a drain the cluster is intentionally not converged.
+	if sd := a.Status.ScaleDown; sd != nil && sd.Phase == engine.PhaseDraining {
+		demand := a.Spec.Scaling.MaxReplicas // unknown demand aborts and restores capacity
+		if floor, err := engine.ScheduleFloor(now, a.Spec.Sources.Schedules); err == nil {
+			demand = engine.Demand(a.Spec.RequestedReplicas, floor, a.Spec.Scaling)
+		}
+		policy := api.ScaleDown{}
+		if a.Spec.ScaleDown != nil {
+			policy = *a.Spec.ScaleDown
+		}
+		d := engine.ProgressDrain(engine.DrainInput{Now: now, Status: *sd, Count: current, Cancel: !engine.Allowed(a.Spec) || a.Spec.Mode != "Auto", Demand: demand, Policy: policy, MaxStaleness: 2 * poll, Pods: a.Status.Replicas, State: observe()})
+		message := fmt.Sprintf("NodeSet %s: %d -> %d %s", a.Spec.TargetRef.NodeSet, sd.FromReplicas, sd.FromReplicas-1, d.Reason)
+		drainSeconds.WithLabelValues(a.Namespace, a.Name).Set(now.Sub(sd.StartedAt.Time).Seconds())
+		if d.Phase == engine.PhaseDraining {
+			sd.Reason = d.Reason
+			a.Status.DesiredReplicas = sd.FromReplicas - 1
+			return finish("ScaleDownDraining", message, true, true)
+		}
+		if d.Phase == engine.PhaseAborted && d.Reason != engine.ReasonExternalChange {
+			// Lab-validated: restoring count makes ECK cancel the node shutdown and keep the Pod.
+			patch, err := RestorePatch(es, index, sd.FromReplicas)
+			if err == nil {
+				err = r.Patch(ctx, es, client.RawPatch(types.JSONPatchType, patch), client.FieldOwner("elasticsearch-queue-autoscaler"))
+			}
+			if err != nil {
+				return finish("PatchRejected", "scale-down abort could not restore count: "+err.Error(), false, true)
+			}
+			a.Status.CurrentReplicas = sd.FromReplicas
+		}
+		t := metav1.NewTime(now)
+		sd.Phase, sd.Reason, sd.FinishedAt = d.Phase, d.Reason, &t
+		a.Status.DesiredReplicas = a.Status.CurrentReplicas
+		drainSeconds.WithLabelValues(a.Namespace, a.Name).Set(0)
+		scaleDowns.WithLabelValues(d.Phase, d.Reason).Inc()
+		if d.Phase == engine.PhaseRemoved {
+			return finish("ScaleDownCompleted", message, true, true)
+		}
+		return finish("ScaleDownAborted", message, false, true)
+	}
 	// The operation marker is cluster-wide; compare it against its own NodeSet.
 	if v := annotations[PendingAnnotation]; v != "" {
 		count, err := strconv.ParseInt(v, 10, 32)
@@ -192,7 +248,6 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			hosts[pod.Spec.NodeName] = true
 		}
 	}
-	endpoint := fmt.Sprintf("https://%s-es-http.%s.svc:9200", es.GetName(), es.GetNamespace())
 	if e = r.Safety.Check(ctx, endpoint, a.Spec.Safety, total); e != nil {
 		return finish("SafetyBlocked", e.Error(), false, true)
 	}
@@ -203,8 +258,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	desired := engine.Desired(current, a.Spec.RequestedReplicas, floor, a.Spec.Scaling)
 	a.Status.DesiredReplicas = desired
 	if desired <= current {
-		return finish("NoChange", "scale down disabled; current capacity retained", true, true)
+		if !engine.Allowed(a.Spec) {
+			a.Status.LowDemandSince = nil
+			return finish("NoChange", "scale down disabled; current capacity retained", true, true)
+		}
+		return r.scaleDown(ctx, &a, &base, es, index, current, floor, now, poll, observe, finish, req)
 	}
+	a.Status.LowDemandSince = nil
 	if v := annotations[CooldownUntilAnnotation]; v != "" {
 		until, err := time.Parse(time.RFC3339Nano, v)
 		if err != nil {
@@ -264,6 +324,86 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	t := metav1.NewTime(now)
 	a.Status.LastScaleTime = &t
 	return finish("ScaledUp", message, true, true)
+}
+
+type finisher func(reason, message string, ready bool, reset bool) (ctrl.Result, error)
+
+// scaleDown runs the ADR 0006 gates and, when they all hold, starts removing one node.
+func (r *Reconciler) scaleDown(ctx context.Context, a *api.ElasticsearchQueueAutoscaler, base **api.ElasticsearchQueueAutoscaler, es *unstructured.Unstructured, index int, current, floor int32, now time.Time, poll time.Duration, observe func() *engine.ClusterState, finish finisher, req ctrl.Request) (ctrl.Result, error) {
+	demand := engine.Demand(a.Spec.RequestedReplicas, floor, a.Spec.Scaling)
+	var state *engine.ClusterState
+	if demand < current {
+		state = observe()
+	}
+	var low *time.Time
+	if a.Status.LowDemandSince != nil {
+		t := a.Status.LowDemandSince.Time
+		low = &t
+	}
+	d := engine.PlanScaleDown(engine.DownInput{Now: now, Current: current, Demand: demand, MinReplicas: a.Spec.Scaling.MinReplicas, MaxShardsPerNode: a.Spec.Safety.MaxShardsPerNode, MaxStaleness: 2 * poll, Policy: a.Spec.ScaleDown, LowDemandSince: low, Last: a.Status.ScaleDown, State: state})
+	a.Status.LowDemandSince = nil
+	if d.LowDemandSince != nil {
+		t := metav1.NewTime(*d.LowDemandSince)
+		a.Status.LowDemandSince = &t
+	}
+	if p := d.Projection; p != nil {
+		projected.WithLabelValues(a.Namespace, a.Name, "disk").Set(p.DiskPercent)
+		projected.WithLabelValues(a.Namespace, a.Name, "heap").Set(p.HeapPercent)
+		projected.WithLabelValues(a.Namespace, a.Name, "cpu").Set(p.CPUPercent)
+	}
+	if !d.Start {
+		return finish("NoChange", "scale down: "+d.Reason, true, true)
+	}
+	if v := es.GetAnnotations()[CooldownUntilAnnotation]; v != "" {
+		until, err := time.Parse(time.RFC3339Nano, v)
+		if err != nil {
+			return finish("SafetyBlocked", "invalid cooldown-until timestamp", false, true)
+		}
+		if now.Before(until) {
+			return finish("Cooldown", "waiting for previous writer's cluster cooldown", true, true)
+		}
+	}
+	victim := state.Nodes[len(state.Nodes)-1]
+	timeout := engine.DrainTimeout(*a.Spec.ScaleDown, victim.StoreBytes)
+	a.Status.DesiredReplicas = d.Desired
+	p := d.Projection
+	message := fmt.Sprintf("NodeSet %s: %d -> %d scale down of %s (demand=%d disk=%.1f%% heap=%.1f%% cpu=%.1f%% drainTimeout=%ds)", a.Spec.TargetRef.NodeSet, current, d.Desired, victim.Name, demand, p.DiskPercent, p.HeapPercent, p.CPUPercent, timeout)
+	if a.Spec.Mode == "Audit" || a.Spec.Mode == "" {
+		return finish("Audit", message, true, true)
+	}
+	var fresh api.ElasticsearchQueueAutoscaler
+	if e := r.Reader.Get(ctx, req.NamespacedName, &fresh); e != nil {
+		return ctrl.Result{}, e
+	}
+	if fresh.UID != a.UID || fresh.Generation != a.Generation || !fresh.DeletionTimestamp.IsZero() {
+		return ctrl.Result{Requeue: true}, nil
+	}
+	patch, e := ScaleDownPatch(es, index, current)
+	if e != nil {
+		return ctrl.Result{}, e
+	}
+	opts := []client.PatchOption{client.FieldOwner("elasticsearch-queue-autoscaler")}
+	if a.Spec.Mode == "DryRun" {
+		if e = r.Patch(ctx, es, client.RawPatch(types.JSONPatchType, patch), append(opts, client.DryRunAll)...); e != nil {
+			return finish("PatchRejected", e.Error(), false, true)
+		}
+		return finish("DryRun", message, true, true)
+	}
+	// Persist the intent before the decrement: if the process dies in between, the
+	// next reconcile sees count==fromReplicas and closes it as ExternalChange.
+	previous := a.Status.ScaleDown
+	a.Status.ScaleDown = &api.ScaleDownStatus{Phase: engine.PhaseDraining, Reason: engine.ReasonMigrating, FromReplicas: current, StartedAt: metav1.NewTime(now), NodeBytes: victim.StoreBytes, DrainTimeoutSeconds: timeout}
+	a.Status.LowDemandSince = nil
+	if e = r.Status().Patch(ctx, a, client.MergeFromWithOptions(*base, client.MergeFromWithOptimisticLock{})); e != nil {
+		return ctrl.Result{}, e
+	}
+	*base = a.DeepCopy()
+	if e = r.Patch(ctx, es, client.RawPatch(types.JSONPatchType, patch), opts...); e != nil {
+		a.Status.ScaleDown = previous
+		return finish("PatchRejected", e.Error(), false, true)
+	}
+	scaleDowns.WithLabelValues(engine.PhaseDraining, engine.ReasonReady).Inc()
+	return finish("ScaleDownStarted", message, true, true)
 }
 
 // Target rejects implicit/default roles and master-eligible NodeSets in this MVP.
@@ -382,6 +522,40 @@ func ScalePatch(es *unstructured.Unstructured, index int, current, desired int32
 		{"op": "add", "path": "/metadata/annotations/queue-autoscaler.io~1cooldown-until", "value": now.Add(time.Duration(cooldownSeconds) * time.Second).UTC().Format(time.RFC3339Nano)},
 	}
 	return json.Marshal(op)
+}
+
+// ScaleDownPatch removes exactly one node by CAS; ECK drains it through the node
+// shutdown API before deleting the Pod (validated in the lab, ADR 0006).
+func ScaleDownPatch(es *unstructured.Unstructured, index int, current int32) ([]byte, error) {
+	if current < 2 {
+		return nil, fmt.Errorf("cannot remove the last node")
+	}
+	return stepPatch(es, index, current, current-1)
+}
+
+// RestorePatch aborts a drain by putting the node back; ECK then cancels the
+// node shutdown and keeps the Pod (validated in the lab, ADR 0006).
+func RestorePatch(es *unstructured.Unstructured, index int, from int32) ([]byte, error) {
+	if from < 2 {
+		return nil, fmt.Errorf("invalid fromReplicas")
+	}
+	return stepPatch(es, index, from-1, from)
+}
+
+func stepPatch(es *unstructured.Unstructured, index int, current, desired int32) ([]byte, error) {
+	sets, _, _ := unstructured.NestedSlice(es.Object, "spec", "nodeSets")
+	if index < 0 || index >= len(sets) {
+		return nil, fmt.Errorf("invalid nodeSet index")
+	}
+	n := sets[index].(map[string]any)
+	return json.Marshal([]map[string]any{
+		{"op": "test", "path": "/metadata/resourceVersion", "value": es.GetResourceVersion()},
+		{"op": "test", "path": fmt.Sprintf("/spec/nodeSets/%d/name", index), "value": n["name"]},
+		{"op": "test", "path": fmt.Sprintf("/spec/nodeSets/%d/count", index), "value": current},
+		{"op": "replace", "path": fmt.Sprintf("/spec/nodeSets/%d/count", index), "value": desired},
+		{"op": "add", "path": "/metadata/annotations/queue-autoscaler.io~1pending-count", "value": strconv.Itoa(int(desired))},
+		{"op": "add", "path": "/metadata/annotations/queue-autoscaler.io~1pending-node-set", "value": n["name"]},
+	})
 }
 
 // Demand changes do not restart stabilization. Configuration/mode changes do.

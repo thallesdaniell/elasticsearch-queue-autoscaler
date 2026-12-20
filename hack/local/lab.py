@@ -108,7 +108,7 @@ try:
  urllib.request.urlopen(index,context=context).close()
 except urllib.error.HTTPError as e:
  if e.code != 400 or 'resource_already_exists_exception' not in e.read().decode(): raise
-body=json.dumps({'name':'eqa-local-monitor','role_descriptors':{'monitor':{'cluster':['monitor'],'indices':[{'names':['*'],'privileges':['monitor'],'allow_restricted_indices':True}]}}}).encode()
+body=json.dumps({'name':'eqa-local-monitor','role_descriptors':{'monitor':{'cluster':['monitor'],'indices':[{'names':['*'],'privileges':['monitor','view_index_metadata'],'allow_restricted_indices':True}]}}}).encode()
 req=urllib.request.Request('https://search-es-http:9200/_security/api_key',data=body,headers={'Content-Type':'application/json','Authorization':'Basic '+base64.b64encode(('elastic:'+password).encode()).decode()})
 with urllib.request.urlopen(req,context=ssl.create_default_context(cafile='/ca/tls.crt')) as r:
  print(json.load(r)['encoded'])

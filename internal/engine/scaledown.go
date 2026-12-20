@@ -38,18 +38,27 @@ const (
 	ReasonCompleted       = "Completed"
 	ReasonDemandIncreased = "DemandIncreased"
 	ReasonDrainTimeout    = "DrainTimeout"
+	ReasonCancelled       = "Cancelled"
+	ReasonExternalChange  = "ExternalChange"
 )
 
 // NodeStats describes one data node of the target NodeSet.
 type NodeStats struct {
 	Name string
 	// Zone is the allocation awareness attribute value; required when awareness is enabled.
-	Zone                          string
+	Zone string
+	// DiskUsedBytes is the filesystem usage; it can include data other than shards.
 	DiskUsedBytes, DiskTotalBytes int64
-	HeapUsedBytes, HeapMaxBytes   int64
+	// StoreBytes is the shard data on the node: what a drain actually moves.
+	StoreBytes int64
+	// HeapUsedBytes is the old-generation pool: total heap swings with young-gen garbage.
+	HeapUsedBytes, HeapMaxBytes int64
 	// CPUPercent is the node average over the hysteresis window, not an instant sample.
 	CPUPercent float64
 	Shards     int
+	// LargestShardBytes is the biggest shard copy on the node. Routing by tenant
+	// makes shard sizes uneven, so an even split of DiskUsedBytes is optimistic.
+	LargestShardBytes int64
 }
 
 // ClusterState is the observed Elasticsearch state used by the scale-down gates.
@@ -184,8 +193,12 @@ func PlanScaleDown(in DownInput) DownDecision {
 }
 
 type DrainInput struct {
-	Now          time.Time
-	Status       api.ScaleDownStatus
+	Now    time.Time
+	Status api.ScaleDownStatus
+	// Count is the NodeSet count currently in the Elasticsearch spec.
+	Count int32
+	// Cancel is set when the policy no longer allows scale down or the mode is not Auto.
+	Cancel       bool
 	Demand       int32
 	Policy       api.ScaleDown
 	MaxStaleness time.Duration
@@ -198,14 +211,26 @@ type DrainDecision struct {
 	Phase, Reason string
 }
 
-// ProgressDrain evaluates an in-flight removal. It only observes ECK's migration;
-// what an abort does to count is the controller's decision (pending lab validation).
+// ProgressDrain evaluates an in-flight removal. It only observes ECK's migration.
+// The lab showed that restoring count=FromReplicas makes ECK cancel the node
+// shutdown without recreating the Pod, so an abort restores count, unless
+// someone else already changed it (ExternalChange).
 func ProgressDrain(in DrainInput) DrainDecision {
 	target := in.Status.FromReplicas - 1
+	if in.Count != target {
+		return DrainDecision{PhaseAborted, ReasonExternalChange}
+	}
+	if in.Cancel {
+		return DrainDecision{PhaseAborted, ReasonCancelled}
+	}
 	if in.Demand > target {
 		return DrainDecision{PhaseAborted, ReasonDemandIncreased}
 	}
-	if in.Now.Sub(in.Status.StartedAt.Time) > seconds(in.Policy.DrainTimeoutSeconds) {
+	timeout := in.Policy.DrainTimeoutSeconds
+	if in.Status.DrainTimeoutSeconds > 0 {
+		timeout = in.Status.DrainTimeoutSeconds
+	}
+	if in.Now.Sub(in.Status.StartedAt.Time) > seconds(timeout) {
 		return DrainDecision{PhaseAborted, ReasonDrainTimeout}
 	}
 	s := in.State
@@ -224,6 +249,26 @@ func ProgressDrain(in DrainInput) DrainDecision {
 	return DrainDecision{PhaseDraining, ReasonMigrating}
 }
 
+// DrainTimeout is the effective drain timeout for a node holding nodeBytes:
+// the policy floor, extended to nodeBytes/DrainBytesPerSecond when longer.
+func DrainTimeout(p api.ScaleDown, nodeBytes int64) int32 {
+	t := int64(p.DrainTimeoutSeconds)
+	if p.DrainBytesPerSecond > 0 && nodeBytes > 0 {
+		if b := (nodeBytes + p.DrainBytesPerSecond - 1) / p.DrainBytesPerSecond; b > t {
+			t = b
+		}
+	}
+	if t > math.MaxInt32 {
+		t = math.MaxInt32
+	}
+	return int32(t)
+}
+
+// Allowed reports whether the spec opts in to scale down on both switches.
+func Allowed(s api.ElasticsearchQueueAutoscalerSpec) bool {
+	return s.ScaleDown != nil && s.ScaleDown.Enabled && !s.Safety.BlockScaleDown
+}
+
 func seconds(v int32) time.Duration { return time.Duration(v) * time.Second }
 
 func stale(now, observed time.Time, max time.Duration) bool {
@@ -237,7 +282,7 @@ func validNodes(s *ClusterState, want int) bool {
 	for _, n := range s.Nodes {
 		if n.DiskTotalBytes <= 0 || n.DiskUsedBytes < 0 || n.DiskUsedBytes > n.DiskTotalBytes ||
 			n.HeapMaxBytes <= 0 || n.HeapUsedBytes < 0 || n.HeapUsedBytes > n.HeapMaxBytes ||
-			n.CPUPercent < 0 || math.IsNaN(n.CPUPercent) || n.Shards < 0 || (s.AwarenessEnabled && n.Zone == "") {
+			n.CPUPercent < 0 || math.IsNaN(n.CPUPercent) || n.Shards < 0 || n.StoreBytes < 0 || n.StoreBytes > n.DiskTotalBytes || n.LargestShardBytes < 0 || n.LargestShardBytes > n.DiskTotalBytes || (s.AwarenessEnabled && n.Zone == "") {
 			return false
 		}
 	}
@@ -261,7 +306,9 @@ func project(nodes []NodeStats) Projection {
 	shareShards := (v.Shards + len(rest) - 1) / len(rest)
 	var p Projection
 	for _, n := range rest {
-		p.DiskPercent = math.Max(p.DiskPercent, 100*(float64(n.DiskUsedBytes)+float64(v.DiskUsedBytes)/k)/float64(n.DiskTotalBytes))
+		// A remaining node can receive up to an even share plus one whole shard.
+		incoming := math.Min(float64(v.StoreBytes), float64(v.StoreBytes)/k+float64(v.LargestShardBytes))
+		p.DiskPercent = math.Max(p.DiskPercent, 100*(float64(n.DiskUsedBytes)+incoming)/float64(n.DiskTotalBytes))
 		p.HeapPercent = math.Max(p.HeapPercent, 100*(float64(n.HeapUsedBytes)+float64(v.HeapUsedBytes)/k)/float64(n.HeapMaxBytes))
 		p.CPUPercent = math.Max(p.CPUPercent, n.CPUPercent+v.CPUPercent/k)
 		if s := n.Shards + shareShards; s > p.ShardsPerNode {

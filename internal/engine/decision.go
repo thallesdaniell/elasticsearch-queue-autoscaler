@@ -12,7 +12,7 @@ func Validate(s api.ElasticsearchQueueAutoscalerSpec) error {
 	if c.MinReplicas < 1 || c.MaxReplicas < c.MinReplicas || c.MaxReplicas > 10000 || c.MaxStep < 1 || c.PollSeconds < 15 || c.StabilizationSeconds < 0 || c.CooldownSeconds < 60 || (c.ConvergenceTimeoutSeconds != 0 && c.ConvergenceTimeoutSeconds < 60) {
 		return fmt.Errorf("invalid scaling configuration")
 	}
-	if !s.Safety.BlockScaleDown || s.Safety.MaxDiskUsedPercent < 1 || s.Safety.MaxDiskUsedPercent > 100 || s.Safety.MaxShardsPerNode < 1 || (s.Safety.RequiredHealth != "green" && s.Safety.RequiredHealth != "yellow") {
+	if s.Safety.MaxDiskUsedPercent < 1 || s.Safety.MaxDiskUsedPercent > 100 || s.Safety.MaxShardsPerNode < 1 || (s.Safety.RequiredHealth != "green" && s.Safety.RequiredHealth != "yellow") {
 		return fmt.Errorf("invalid safety configuration")
 	}
 	if e := validateScaleDown(s); e != nil {
@@ -110,12 +110,18 @@ func Desired(current, requested, floor int32, c api.Scaling) int32 {
 
 func validateScaleDown(s api.ElasticsearchQueueAutoscalerSpec) error {
 	d := s.ScaleDown
+	if !s.Safety.BlockScaleDown && (d == nil || !d.Enabled) {
+		return fmt.Errorf("safety.blockScaleDown=false requires scaleDown.enabled=true")
+	}
 	if d == nil {
 		return nil
 	}
-	// Until the controller drains nodes, blockScaleDown must stay true, so enabled must stay false.
+	// Scale down needs both opt-ins: an enabled policy and blockScaleDown=false.
 	if d.Enabled && s.Safety.BlockScaleDown {
 		return fmt.Errorf("scaleDown.enabled requires safety.blockScaleDown=false")
+	}
+	if d.DrainBytesPerSecond != 0 && d.DrainBytesPerSecond < 1<<20 {
+		return fmt.Errorf("invalid scaleDown configuration")
 	}
 	if d.StabilizationSeconds < 1800 || d.CooldownSeconds < 600 || d.DrainTimeoutSeconds < 600 ||
 		d.MaxProjectedDiskPercent < 1 || d.MaxProjectedDiskPercent > 70 ||

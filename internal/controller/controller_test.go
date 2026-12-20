@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	api "github.com/thallesdaniell/elasticsearch-queue-autoscaler/api/v1alpha1"
+	"github.com/thallesdaniell/elasticsearch-queue-autoscaler/internal/engine"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -17,9 +18,15 @@ import (
 	"time"
 )
 
-type safe struct{}
+type safe struct{ state func() *engine.ClusterState }
 
 func (safe) Check(context.Context, string, api.Safety, int64) error { return nil }
+func (s safe) State(context.Context, string, string) (*engine.ClusterState, error) {
+	if s.state == nil {
+		return nil, fmt.Errorf("no state")
+	}
+	return s.state(), nil
+}
 func fixture(t *testing.T) (*Reconciler, *api.ElasticsearchQueueAutoscaler, *unstructured.Unstructured) {
 	t.Helper()
 	scheme := runtime.NewScheme()

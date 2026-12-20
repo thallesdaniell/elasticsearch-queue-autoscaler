@@ -20,7 +20,7 @@ func policy() *api.ScaleDown {
 func healthy(n int) *ClusterState {
 	s := &ClusterState{ObservedAt: t0, Health: "green", MaxIndexReplicas: 1}
 	for i := 0; i < n; i++ {
-		s.Nodes = append(s.Nodes, NodeStats{Name: "data-" + string(rune('0'+i)), DiskUsedBytes: 30 * gib, DiskTotalBytes: 100 * gib, HeapUsedBytes: 4 * gib, HeapMaxBytes: 10 * gib, CPUPercent: 20, Shards: 10})
+		s.Nodes = append(s.Nodes, NodeStats{Name: "data-" + string(rune('0'+i)), DiskUsedBytes: 30 * gib, StoreBytes: 30 * gib, DiskTotalBytes: 100 * gib, HeapUsedBytes: 4 * gib, HeapMaxBytes: 10 * gib, CPUPercent: 20, Shards: 10})
 	}
 	return s
 }
@@ -85,7 +85,7 @@ func TestPlanScaleDownGates(t *testing.T) {
 		{"awareness zone unknown", func(in *DownInput) { in.State.AwarenessEnabled = true }, ReasonMetricsMissing},
 		{"projected disk", func(in *DownInput) {
 			for i := range in.State.Nodes {
-				in.State.Nodes[i].DiskUsedBytes = 53 * gib // 53 + 53/3 = 70.67%
+				in.State.Nodes[i].DiskUsedBytes, in.State.Nodes[i].StoreBytes = 53*gib, 53*gib // 53 + 53/3 = 70.67%
 			}
 		}, ReasonDisk},
 		{"projected heap", func(in *DownInput) {
@@ -145,20 +145,20 @@ func TestPlanScaleDownAwarenessKeepsZones(t *testing.T) {
 func TestPlanScaleDownRemovesHighestOrdinal(t *testing.T) {
 	in := ready(4)
 	for i := range in.State.Nodes {
-		in.State.Nodes[i].DiskUsedBytes = 45 * gib // 45 + 45/3 = 60%
+		in.State.Nodes[i].DiskUsedBytes, in.State.Nodes[i].StoreBytes = 45*gib, 45*gib // 45 + 45/3 = 60%
 	}
 	if got := PlanScaleDown(in); !got.Start {
 		t.Fatalf("got %+v", got)
 	}
 	// Only the last node is removed by ECK, so its load is what moves: 45 + 90/3 = 75%.
-	in.State.Nodes[3].DiskUsedBytes = 90 * gib
+	in.State.Nodes[3].DiskUsedBytes, in.State.Nodes[3].StoreBytes = 90*gib, 90*gib
 	if got := PlanScaleDown(in); got.Reason != ReasonDisk {
 		t.Fatalf("got %+v", got)
 	}
 }
 
 func drain() DrainInput {
-	return DrainInput{Now: t0, Status: api.ScaleDownStatus{Phase: PhaseDraining, FromReplicas: 4, StartedAt: metav1.NewTime(t0.Add(-10 * time.Minute))}, Demand: 3, Policy: *policy(), MaxStaleness: time.Minute, Pods: 4, State: func() *ClusterState { s := healthy(4); s.RelocatingShards = 3; return s }()}
+	return DrainInput{Now: t0, Status: api.ScaleDownStatus{Phase: PhaseDraining, FromReplicas: 4, StartedAt: metav1.NewTime(t0.Add(-10 * time.Minute))}, Count: 3, Demand: 3, Policy: *policy(), MaxStaleness: time.Minute, Pods: 4, State: func() *ClusterState { s := healthy(4); s.RelocatingShards = 3; return s }()}
 }
 
 func TestProgressDrain(t *testing.T) {
@@ -177,6 +177,13 @@ func TestProgressDrain(t *testing.T) {
 		{"timeout", func(in *DrainInput) { in.Status.StartedAt = metav1.NewTime(t0.Add(-121 * time.Minute)) }, PhaseAborted, ReasonDrainTimeout},
 		{"metrics missing keeps waiting", func(in *DrainInput) { in.State = nil }, PhaseDraining, ReasonMetricsMissing},
 		{"metrics stale keeps waiting", func(in *DrainInput) { in.State.ObservedAt = t0.Add(-time.Hour) }, PhaseDraining, ReasonMetricsStale},
+		{"count restored by someone else", func(in *DrainInput) { in.Count = 4 }, PhaseAborted, ReasonExternalChange},
+		{"count lowered by someone else", func(in *DrainInput) { in.Count = 2 }, PhaseAborted, ReasonExternalChange},
+		{"cancelled", func(in *DrainInput) { in.Cancel = true }, PhaseAborted, ReasonCancelled},
+		{"timeout fixed at decrement", func(in *DrainInput) {
+			in.Status.DrainTimeoutSeconds = 4 * 3600
+			in.Status.StartedAt = metav1.NewTime(t0.Add(-3 * time.Hour))
+		}, PhaseDraining, ReasonMigrating},
 		{"timeout wins over missing metrics", func(in *DrainInput) {
 			in.State = nil
 			in.Status.StartedAt = metav1.NewTime(t0.Add(-3 * time.Hour))
@@ -212,7 +219,7 @@ func FuzzScaleDownContract(f *testing.F) {
 			in.State.Health = "yellow"
 		}
 		for i := range in.State.Nodes {
-			in.State.Nodes[i].DiskUsedBytes = diskGiB * gib
+			in.State.Nodes[i].DiskUsedBytes, in.State.Nodes[i].StoreBytes = diskGiB*gib, diskGiB*gib
 			in.State.Nodes[i].HeapUsedBytes = heapGiB * gib
 			in.State.Nodes[i].CPUPercent = cpu
 			in.State.Nodes[i].Shards = shards
@@ -256,6 +263,63 @@ func FuzzDesiredNeverShrinks(f *testing.F) {
 	})
 }
 
+func TestDrainTimeout(t *testing.T) {
+	p := *policy()
+	p.DrainTimeoutSeconds, p.DrainBytesPerSecond = 600, 10<<20
+	for _, tc := range []struct {
+		bytes int64
+		want  int32
+	}{{0, 600}, {1 << 30, 600}, {10 << 30, 1024}, {10<<30 + 1, 1025}} {
+		if got := DrainTimeout(p, tc.bytes); got != tc.want {
+			t.Fatalf("DrainTimeout(%d)=%d want %d", tc.bytes, got, tc.want)
+		}
+	}
+	p.DrainBytesPerSecond = 0
+	if got := DrainTimeout(p, 1<<40); got != 600 {
+		t.Fatalf("no throughput must keep the floor, got %d", got)
+	}
+}
+
+func TestPlanScaleDownMovesStoreNotFilesystem(t *testing.T) {
+	in := ready(4)
+	// The victim filesystem is shared with other data (emptyDir in the lab): only its shards move.
+	in.State.Nodes[3].DiskUsedBytes, in.State.Nodes[3].StoreBytes = 95*gib, 3*gib
+	if got := PlanScaleDown(in); !got.Start || got.Projection.DiskPercent > 31.01 {
+		t.Fatalf("got %+v %+v", got, got.Projection)
+	}
+}
+
+func TestPlanScaleDownLargestShard(t *testing.T) {
+	in := ready(4)
+	for i := range in.State.Nodes {
+		in.State.Nodes[i].DiskUsedBytes, in.State.Nodes[i].StoreBytes = 45*gib, 45*gib
+	}
+	in.State.Nodes[3].DiskUsedBytes, in.State.Nodes[3].StoreBytes = 30*gib, 30*gib
+	// Even split: 45 + 10 = 55%. One 20 GiB shard can land whole: 45 + 10 + 20 = 75%.
+	if got := PlanScaleDown(in); !got.Start {
+		t.Fatalf("got %+v", got)
+	}
+	in.State.Nodes[3].LargestShardBytes = 20 * gib
+	if got := PlanScaleDown(in); got.Reason != ReasonDisk {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestAllowed(t *testing.T) {
+	s := api.ElasticsearchQueueAutoscalerSpec{ScaleDown: &api.ScaleDown{Enabled: true}}
+	if !Allowed(s) {
+		t.Fatal("enabled policy with blockScaleDown=false must be allowed")
+	}
+	s.Safety.BlockScaleDown = true
+	if Allowed(s) {
+		t.Fatal("blockScaleDown=true must win")
+	}
+	s.Safety.BlockScaleDown, s.ScaleDown.Enabled = false, false
+	if Allowed(s) || Allowed(api.ElasticsearchQueueAutoscalerSpec{}) {
+		t.Fatal("disabled or missing policy must not be allowed")
+	}
+}
+
 func TestDemand(t *testing.T) {
 	c := api.Scaling{MinReplicas: 2, MaxReplicas: 10, MaxStep: 3}
 	for _, tc := range []struct{ requested, floor, want int32 }{{0, 0, 2}, {4, 0, 4}, {1, 5, 5}, {50, 0, 10}} {
@@ -283,6 +347,7 @@ func TestValidateScaleDown(t *testing.T) {
 		{"cpu above ADR", func(d *api.ScaleDown) { d.MaxProjectedCPUPercent = 81 }, false},
 		{"stricter limits", func(d *api.ScaleDown) { d.MaxProjectedDiskPercent = 50 }, true},
 		{"short drain timeout", func(d *api.ScaleDown) { d.DrainTimeoutSeconds = 599 }, false},
+		{"slow drain throughput", func(d *api.ScaleDown) { d.DrainBytesPerSecond = 1 << 19 }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := base
@@ -294,5 +359,22 @@ func TestValidateScaleDown(t *testing.T) {
 				t.Fatalf("Validate=%v want ok=%v", e, tc.ok)
 			}
 		})
+	}
+}
+
+func TestValidateDoubleOptIn(t *testing.T) {
+	base := api.ElasticsearchQueueAutoscalerSpec{RequestedReplicas: 1, Scaling: api.Scaling{MinReplicas: 1, MaxReplicas: 10, MaxStep: 1, PollSeconds: 30, CooldownSeconds: 60}, Safety: api.Safety{RequiredHealth: "green", MaxDiskUsedPercent: 90, MaxShardsPerNode: 1000}}
+	if Validate(base) == nil {
+		t.Fatal("blockScaleDown=false without policy accepted")
+	}
+	p := policy()
+	p.Enabled = false
+	base.ScaleDown = p
+	if Validate(base) == nil {
+		t.Fatal("blockScaleDown=false with disabled policy accepted")
+	}
+	p.Enabled = true
+	if e := Validate(base); e != nil {
+		t.Fatal(e)
 	}
 }

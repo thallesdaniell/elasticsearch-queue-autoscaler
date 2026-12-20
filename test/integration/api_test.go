@@ -4,8 +4,10 @@ package integration
 
 import (
 	"context"
+	"errors"
 	api "github.com/thallesdaniell/elasticsearch-queue-autoscaler/api/v1alpha1"
 	"github.com/thallesdaniell/elasticsearch-queue-autoscaler/internal/controller"
+	"github.com/thallesdaniell/elasticsearch-queue-autoscaler/internal/engine"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -26,6 +28,9 @@ import (
 type healthy struct{}
 
 func (healthy) Check(context.Context, string, api.Safety, int64) error { return nil }
+func (healthy) State(context.Context, string, string) (*engine.ClusterState, error) {
+	return nil, errors.New("scale-down state not used in this test")
+}
 func TestAPIServer(t *testing.T) {
 	ctx := context.Background()
 	preserve := true
@@ -139,7 +144,7 @@ func TestAPIServer(t *testing.T) {
 	invalid = a.DeepCopy()
 	invalid.Spec.Safety.BlockScaleDown = false
 	if e = c.Update(ctx, invalid); e == nil {
-		t.Fatal("accepted scale down enablement")
+		t.Fatal("accepted blockScaleDown=false without an enabled scaleDown policy")
 	}
 	invalid = a.DeepCopy()
 	invalid.Spec.ScaleDown = &api.ScaleDown{Enabled: true}
@@ -156,8 +161,25 @@ func TestAPIServer(t *testing.T) {
 	if e = c.Update(ctx, declared); e != nil {
 		t.Fatal(e)
 	}
-	if d := declared.Spec.ScaleDown; d.Enabled || d.StabilizationSeconds != 1800 || d.CooldownSeconds != 1800 || d.DrainTimeoutSeconds != 7200 || d.MaxProjectedDiskPercent != 70 || d.MaxProjectedHeapPercent != 75 || d.MaxProjectedCPUPercent != 80 {
+	if d := declared.Spec.ScaleDown; d.Enabled || d.StabilizationSeconds != 1800 || d.CooldownSeconds != 1800 || d.DrainTimeoutSeconds != 7200 || d.DrainBytesPerSecond != 10<<20 || d.MaxProjectedDiskPercent != 70 || d.MaxProjectedHeapPercent != 75 || d.MaxProjectedCPUPercent != 80 {
 		t.Fatalf("scaleDown defaults not applied: %+v", d)
+	}
+	invalid = declared.DeepCopy()
+	invalid.Spec.ScaleDown.DrainBytesPerSecond = 1 << 19
+	if e = c.Update(ctx, invalid); e == nil {
+		t.Fatal("accepted drain throughput below 1 MiB/s")
+	}
+	enabled := declared.DeepCopy()
+	enabled.Spec.ScaleDown.Enabled = true
+	enabled.Spec.Safety.BlockScaleDown = false
+	if e = c.Update(ctx, enabled); e != nil {
+		t.Fatalf("rejected both scale-down opt-ins: %v", e)
+	}
+	declared.ResourceVersion = enabled.ResourceVersion
+	declared.Spec.ScaleDown.Enabled = false
+	declared.Spec.Safety.BlockScaleDown = true
+	if e = c.Update(ctx, declared); e != nil {
+		t.Fatal(e)
 	}
 	a = declared
 	a.Spec.Mode = "Auto"
