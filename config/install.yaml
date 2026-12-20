@@ -423,7 +423,6 @@ spec:
       ports:
         - protocol: TCP
           port: 8080
-
 ---
 # Source: elasticsearch-queue-autoscaler/templates/serviceaccount.yaml
 apiVersion: v1
@@ -433,7 +432,6 @@ metadata:
   namespace: elastic-system
   annotations:
     {}
-
 ---
 # Source: elasticsearch-queue-autoscaler/templates/rbac.yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -461,7 +459,6 @@ rules:
   - apiGroups: [coordination.k8s.io]
     resources: [leases]
     verbs: [get, create, update]
-
 ---
 # Source: elasticsearch-queue-autoscaler/templates/rbac.yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -477,7 +474,6 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: eqa
-
 ---
 # Source: elasticsearch-queue-autoscaler/templates/service.yaml
 apiVersion: v1
@@ -494,7 +490,6 @@ spec:
     - name: metrics
       port: 8080
       targetPort: metrics
-
 ---
 # Source: elasticsearch-queue-autoscaler/templates/deployment.yaml
 apiVersion: apps/v1
